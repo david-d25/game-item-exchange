@@ -2,7 +2,7 @@
 #   docker build -t game-item-exchange/bots:dev clients/bots
 #   docker run -e CORE_URL=http://host.docker.internal:8080 -e INTERNAL_TOKEN=... game-item-exchange/bots:dev
 
-FROM node:24-alpine AS build
+FROM node:24.22.1-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -10,7 +10,7 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build
 
-FROM node:24-alpine
+FROM node:24.22.1-alpine
 LABEL org.opencontainers.image.source=https://github.com/david-d25/game-item-exchange
 ENV NODE_ENV=production
 WORKDIR /app

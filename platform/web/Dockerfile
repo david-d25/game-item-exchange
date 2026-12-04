@@ -2,7 +2,7 @@
 #   docker build -t game-item-exchange/web:dev platform/web
 #   docker run -p 8081:80 -e CORE_URL=http://host.docker.internal:8080 game-item-exchange/web:dev
 
-FROM node:24-alpine AS build
+FROM node:24.22.1-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund

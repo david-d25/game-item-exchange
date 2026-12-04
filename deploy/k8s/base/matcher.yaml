@@ -28,6 +28,6 @@ spec:
               memory: 256Mi
               cpu: 100m
             limits:
-              memory: 384Mi
+              memory: 512Mi
           # No probes: on any error the matcher exits, and Kubernetes restarts it. Its metrics endpoint
           # would not do as a liveness probe: it keeps answering after the matching loop has stopped.
