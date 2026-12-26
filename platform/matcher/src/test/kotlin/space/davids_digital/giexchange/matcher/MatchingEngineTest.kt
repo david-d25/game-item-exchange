@@ -279,6 +279,23 @@ class MatchingEngineTest {
     }
 
     @Test
+    fun `a command is recognized as repeated within the deduplication window and forgotten after it`() {
+        val window = MatchingEngine.DEDUPLICATION_WINDOW
+        val first = place(1, BUY, 300, commandId = 1)
+        engine.apply(first)
+        for (id in 2L..window) {
+            engine.apply(cancel(id, commandId = id))
+        }
+
+        // `window` distinct commands so far: the first one is the oldest still remembered
+        assertEquals(listOf(), engine.apply(first).describe())
+
+        // One more pushes it out. Not a wish, but the price of bounded memory
+        engine.apply(cancel(window + 1L, commandId = window + 1L))
+        assertEquals(listOf("rested 1 1"), engine.apply(first).describe())
+    }
+
+    @Test
     fun `orders with same price are executed in fifo order`() {
         engine.apply(place(7001, BUY, 300, 1, commandId = 42))
         engine.apply(place(7004, BUY, 300, 1, commandId = 41))
@@ -343,8 +360,9 @@ class MatchingEngineTest {
 
     private fun cancel(
         orderId: Long,
+        commandId: Long = nextCommandId++,
     ) = CancelOrder(
-        commandId = CommandId(nextCommandId++),
+        commandId = CommandId(commandId),
         marketKey = market,
         issuedAt = 0,
         orderId = OrderId(orderId),
