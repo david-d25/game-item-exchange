@@ -19,7 +19,6 @@ import org.apache.kafka.clients.consumer.OffsetAndMetadata
 import org.apache.kafka.clients.producer.KafkaProducer
 import org.apache.kafka.clients.producer.ProducerConfig
 import org.apache.kafka.clients.producer.ProducerRecord
-import org.apache.kafka.clients.producer.RecordMetadata
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.WakeupException
 import org.apache.kafka.common.serialization.StringDeserializer
@@ -36,7 +35,6 @@ import space.davids_digital.giexchange.contracts.TradeExecuted
 import java.net.InetSocketAddress
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Future
 
 fun main() {
     val bootstrapServers = System.getenv("KAFKA_BOOTSTRAP_SERVERS") ?: "localhost:9092"
@@ -92,8 +90,9 @@ private fun startMetricsServer(registry: PrometheusMeterRegistry, port: Int): Ht
  * beginning to rebuild them. Results of commands before the committed offset were already published by the
  * previous owner, so during that part of the replay nothing is published.
  *
- * Any unexpected error stops the process. After a restart the replay restores exactly the same state,
- * and results published twice have the same ids, so core drops the duplicates.
+ * The results of a batch and its offsets are committed in one Kafka transaction.
+ *
+ * Any unexpected error stops the process. After a restart the replay restores exactly the same state.
  */
 class Matcher(bootstrapServers: String, private val registry: MeterRegistry) {
     private val log = LoggerFactory.getLogger(javaClass)
@@ -105,6 +104,8 @@ class Matcher(bootstrapServers: String, private val registry: MeterRegistry) {
             // Incremental rebalancing: partitions that stay with this instance keep their order books
             ConsumerConfig.GROUP_PROTOCOL_CONFIG to "consumer",
             ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG to false,
+            // The relay publishes in transactions: never match commands of an aborted one
+            ConsumerConfig.ISOLATION_LEVEL_CONFIG to "read_committed",
             ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG to StringDeserializer::class.java,
             ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG to StringDeserializer::class.java,
         )
@@ -115,7 +116,9 @@ class Matcher(bootstrapServers: String, private val registry: MeterRegistry) {
             ProducerConfig.BOOTSTRAP_SERVERS_CONFIG to bootstrapServers,
             ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG to StringSerializer::class.java,
             ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG to StringSerializer::class.java,
-            // Both are defaults in modern clients. Stated explicitly because result ordering depends on them.
+            // Stable across restarts of the container, so the next run aborts what this one left unfinished
+            ProducerConfig.TRANSACTIONAL_ID_CONFIG to "matcher-${System.getenv("HOSTNAME") ?: "local"}",
+            // Required by transactions
             ProducerConfig.ACKS_CONFIG to "all",
             ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG to true,
         )
@@ -172,6 +175,7 @@ class Matcher(bootstrapServers: String, private val registry: MeterRegistry) {
     fun run() {
         consumer.subscribe(listOf(Topics.ORDERS), rebalanceListener)
         try {
+            producer.initTransactions()
             while (true) {
                 val records = consumer.poll(Duration.ofMillis(500))
                 if (!records.isEmpty) {
@@ -189,7 +193,7 @@ class Matcher(bootstrapServers: String, private val registry: MeterRegistry) {
     }
 
     private fun process(records: ConsumerRecords<String, String>) {
-        val sends = mutableListOf<Future<RecordMetadata>>()
+        val outgoing = mutableListOf<ProducerRecord<String, String>>()
         val offsets = HashMap<TopicPartition, OffsetAndMetadata>()
 
         for (record in records) {
@@ -205,18 +209,24 @@ class Matcher(bootstrapServers: String, private val registry: MeterRegistry) {
             if (live) {
                 for (result in results) {
                     val payload = ContractsJson.encodeToString<MatchResult>(result)
-                    sends += producer.send(ProducerRecord(Topics.MATCH_RESULTS, result.marketKey.value, payload))
+                    outgoing += ProducerRecord(Topics.MATCH_RESULTS, result.marketKey.value, payload)
                 }
                 registry.counter("matcher.trades").increment(results.count { it is TradeExecuted }.toDouble())
                 offsets[TopicPartition(record.topic(), record.partition())] = OffsetAndMetadata(record.offset() + 1)
             }
         }
 
-        // Results first, offsets second: a crash in between means publishing again, never losing results
-        sends.forEach { it.get() }
-        if (offsets.isNotEmpty()) {
-            consumer.commitSync(offsets)
-        }
+        // Nothing but replay in this batch
+        if (offsets.isEmpty()) return
+
+        // Results and offsets become visible together or not at all. Without the transaction a batch that Kafka
+        // gave up on could leave later results in the topic without the earlier ones, and core cannot apply those.
+        // A failure here stops the process; the unfinished transaction is aborted and never read.
+        producer.beginTransaction()
+        outgoing.forEach { producer.send(it) }
+        producer.sendOffsetsToTransaction(offsets, consumer.groupMetadata())
+        // Throws if any of the sends failed
+        producer.commitTransaction()
     }
 }
 

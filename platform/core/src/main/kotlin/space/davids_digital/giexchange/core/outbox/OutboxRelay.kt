@@ -3,20 +3,29 @@ package space.davids_digital.giexchange.core.outbox
 import io.micrometer.core.instrument.Counter
 import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
+import jakarta.annotation.PreDestroy
+import org.apache.kafka.clients.producer.KafkaProducer
+import org.apache.kafka.clients.producer.ProducerConfig
+import org.apache.kafka.clients.producer.ProducerRecord
+import org.apache.kafka.common.serialization.StringSerializer
 import org.slf4j.LoggerFactory
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.jdbc.core.simple.JdbcClient
-import org.springframework.kafka.core.KafkaTemplate
+import org.springframework.kafka.core.ProducerFactory
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.support.TransactionTemplate
+import java.time.Duration
 import java.util.concurrent.TimeUnit
 
 /**
  * Publishes outbox messages to Kafka in outbox_id order and marks them as sent.
  *
- * Delivery is at least once: if the process dies after Kafka accepted a batch but before the batch
+ * A batch is one Kafka transaction: readers see all of it or none of it, so a batch that partly failed
+ * cannot leave later messages ahead of earlier ones.
+ *
+ * Delivery is still at least once: if the process dies after Kafka committed a batch but before the batch
  * is marked as sent, the batch is sent again, and readers drop the duplicates.
  *
  * Must run as a single instance, otherwise messages of one market may be reordered.
@@ -26,7 +35,7 @@ import java.util.concurrent.TimeUnit
 @ConditionalOnProperty("giexchange.relay.enabled", havingValue = "true")
 class OutboxRelay(
     private val jdbc: JdbcClient,
-    private val kafka: KafkaTemplate<String, String>,
+    private val producerFactory: ProducerFactory<*, *>,
     transactionManager: PlatformTransactionManager,
     registry: MeterRegistry,
 ) {
@@ -35,6 +44,9 @@ class OutboxRelay(
     // Programmatic transactions: @Transactional on a method called from this same class
     // would be silently ignored, because the call does not go through the Spring proxy.
     private val transactions = TransactionTemplate(transactionManager)
+
+    // Created on first use and replaced after any failure. Only the scheduler thread of poll() touches it.
+    private var producer: KafkaProducer<String, String>? = null
 
     private val sent = Counter.builder("outbox.sent")
         .description("Outbox messages published to Kafka")
@@ -103,15 +115,51 @@ class OutboxRelay(
             return@execute 0
         }
 
-        // Sent in outbox_id order; the idempotent producer keeps that order within each partition, even on retries
-        val sends = batch.map { kafka.send(it.topic, it.key, it.payload) }
-        sends.forEach { it.get(SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
+        publish(batch)
 
         jdbc.sql("update outbox set sent_at = now() where outbox_id in (:ids)")
             .param("ids", batch.map { it.id })
             .update()
         sent.increment(batch.size.toDouble())
         batch.size
+    }
+
+    /** Sends the batch in outbox_id order, as one Kafka transaction. */
+    private fun publish(batch: List<OutboxMessage>) {
+        val current = producer ?: newProducer().also { producer = it }
+        try {
+            current.beginTransaction()
+            batch.forEach { current.send(ProducerRecord(it.topic, it.key, it.payload)) }
+            // Throws if any of the sends failed
+            current.commitTransaction()
+        } catch (e: Exception) {
+            // The next producer has the same transactional id: starting it aborts what this one left unfinished
+            close()
+            throw e
+        }
+    }
+
+    private fun newProducer(): KafkaProducer<String, String> {
+        val properties = producerFactory.configurationProperties + mapOf<String, Any>(
+            // Differs between the two pods of a rolling update, so they do not fence each other
+            ProducerConfig.TRANSACTIONAL_ID_CONFIG to "core-relay-${System.getenv("HOSTNAME") ?: "local"}",
+            ProducerConfig.ACKS_CONFIG to "all",
+            ProducerConfig.MAX_BLOCK_MS_CONFIG to MAX_BLOCK_MS,
+        )
+        val created = KafkaProducer(properties, StringSerializer(), StringSerializer())
+        try {
+            created.initTransactions()
+        } catch (e: Exception) {
+            created.close(Duration.ZERO)
+            throw e
+        }
+        return created
+    }
+
+    @PreDestroy
+    fun close() {
+        producer?.close(Duration.ofSeconds(1))
+        producer = null
     }
 
     private fun pendingCount(): Long =
@@ -128,7 +176,7 @@ class OutboxRelay(
 
     private companion object {
         const val BATCH_SIZE = 100
-        const val SEND_TIMEOUT_SECONDS = 10L
+        const val MAX_BLOCK_MS = 10_000
         // Any number unique among the application's advisory locks
         const val LOCK_KEY = 4_101_001L
     }

@@ -42,6 +42,8 @@ More on the design:
   once the cause is fixed. Moving money on top of an inconsistency only makes it worse.
 - **Retries are safe end to end.** Orders carry a client order id: sending the same order twice returns the
   first one. The relay delivers at least once, and every consumer deduplicates.
+- **No holes in topics.** The relay and the matcher write in Kafka transactions and every reader uses
+  `read_committed`, so a partly failed batch never leaves later messages without the earlier ones.
 - **Where the money is.** Every credit in the system came from the `GRANTS` account, whose negative balance
   is the total ever issued. Fees collect in `FEES`. The sum over all accounts is always zero.
 
