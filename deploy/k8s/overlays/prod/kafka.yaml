@@ -85,6 +85,9 @@ spec:
             # are 50 sets of files for three consumer groups
             - name: KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS
               value: "3"
+            # The same for the log of transactions, written by the matcher and the relay
+            - name: KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS
+              value: "3"
             - name: KAFKA_OPTS
               value: -Xmx192m
           # The limit leaves room above the heap on purpose. Pods get no swap, so a container at its limit

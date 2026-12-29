@@ -10,6 +10,7 @@ spring:
   kafka:
     consumer:
       auto-offset-reset: earliest  # a new consumer group starts from the first message, not from "now"
+      isolation-level: read-committed  # results of an aborted matcher transaction do not exist
 giexchange:
   relay:
     enabled: false
